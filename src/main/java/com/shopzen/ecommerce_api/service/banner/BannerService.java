@@ -4,7 +4,6 @@ import com.shopzen.ecommerce_api.dto.banner.BannerDTO;
 import com.shopzen.ecommerce_api.dto.banner.BannerRequestDTO;
 
 import java.util.List;
-import java.util.UUID;
 
 public interface BannerService {
     

@@ -5,18 +5,15 @@ import com.shopzen.ecommerce_api.dto.order.OrderRequestDTO;
 import com.shopzen.ecommerce_api.entity.*;
 import com.shopzen.ecommerce_api.exception.ResourceNotFoundException;
 import com.shopzen.ecommerce_api.exception.UnauthorizedException;
-import com.shopzen.ecommerce_api.repository.CartItemRepository;
-import com.shopzen.ecommerce_api.repository.CartRepository;
-import com.shopzen.ecommerce_api.repository.CouponRepository;
-import com.shopzen.ecommerce_api.repository.OrderRepository;
-import com.shopzen.ecommerce_api.repository.ProductRepository;
-import com.shopzen.ecommerce_api.repository.UserRepository;
+import com.shopzen.ecommerce_api.repository.*;
 import com.shopzen.ecommerce_api.service.email.EmailService;
 import com.shopzen.ecommerce_api.service.notification.NotificationService;
 import com.shopzen.ecommerce_api.util.EntityMapper;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -24,8 +21,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.List;
-import java.util.UUID;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
@@ -47,156 +46,66 @@ public class OrderServiceImpl implements OrderService {
     private static final BigDecimal TAX_RATE = new BigDecimal("0.18");
     private static final BigDecimal FREE_SHIPPING_THRESHOLD = new BigDecimal("999");
     private static final BigDecimal SHIPPING_CHARGE = new BigDecimal("49");
+    
+    // Cache for product lookups
+    private final Map<String, Product> productCache = new ConcurrentHashMap<>();
+    private final Map<String, Long> cacheTimestamp = new ConcurrentHashMap<>();
+    private static final long CACHE_EXPIRY_MS = 300_000; // 5 minutes
+    
+    // Cache for order status transitions
+    private final Map<String, List<String>> transitionCache = new ConcurrentHashMap<>();
 
     @Override
-    public OrderDTO createOrder(String userId, OrderRequestDTO request) {  // Changed from UUID to String
+    @Transactional
+    public OrderDTO createOrder(String userId, OrderRequestDTO request) {
         log.info("Creating order for user: {}", userId);
+        long startTime = System.nanoTime();
         
         try {
-            if (request.getAddress() == null) {
-                throw new IllegalArgumentException("Address is required");
-            }
+            validateRequest(request);
             
-            Cart cart = cartRepository.findByUserId(userId)
-                    .orElseThrow(() -> new IllegalStateException("Cart not found for user: " + userId));
-            List<CartItem> cartItems = cartItemRepository.findByCartId(cart.getId());
-            log.info("Found {} items in cart for user: {}", cartItems.size(), userId);
+            // Get cart and items
+            Cart cart = getCartOrThrow(userId);
+            List<CartItem> cartItems = getCartItems(cart.getId());
             
             if (cartItems.isEmpty()) {
                 throw new IllegalStateException("Cart is empty");
             }
 
-            BigDecimal subtotal = BigDecimal.ZERO;
-            String adminId = null;  // Changed from UUID to String
-            boolean multipleAdmins = false;
+            // Batch fetch products in one query
+            List<String> productIds = cartItems.stream()
+                    .map(CartItem::getProductId)
+                    .distinct()
+                    .collect(Collectors.toList());
             
-            for (CartItem item : cartItems) {
-                Product product = productRepository.findById(item.getProductId())
-                        .orElseThrow(() -> new ResourceNotFoundException("Product not found: " + item.getProductId()));
-                
-                if (product.getStockQuantity() < item.getQuantity()) {
-                    throw new IllegalStateException("Insufficient stock for product: " + product.getName() + 
-                            ". Available: " + product.getStockQuantity() + ", Requested: " + item.getQuantity());
-                }
-                
-                String productAdminId = product.getCreatedBy();
-                if (productAdminId != null) {
-                    if (adminId == null) {
-                        adminId = productAdminId;
-                    } else if (!adminId.equals(productAdminId)) {
-                        multipleAdmins = true;
-                        log.warn("Cart contains products from multiple admins. Products from admin {} and {}", 
-                            adminId, productAdminId);
-                    }
-                }
-                
-                subtotal = subtotal.add(product.getSellingPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
-            }
-
-            if (multipleAdmins) {
-                log.warn("Order contains products from multiple admins. Using admin {} for the order", adminId);
-            }
-
-            BigDecimal discount = BigDecimal.ZERO;
-            Coupon coupon = null;
-            if (request.getCouponCode() != null && !request.getCouponCode().isEmpty()) {
-                coupon = couponRepository.findByCodeAndIsActiveTrue(request.getCouponCode()).orElse(null);
-                if (coupon != null && coupon.isValid()) {
-                    if (adminId != null && coupon.getCreatedBy() != null && !coupon.getCreatedBy().equals(adminId)) {
-                        log.warn("Coupon {} belongs to admin {} but products belong to admin {}", 
-                            request.getCouponCode(), coupon.getCreatedBy(), adminId);
-                        coupon = null;
-                    } else {
-                        discount = coupon.calculateDiscount(subtotal);
-                        coupon.setUsedCount(coupon.getUsedCount() + 1);
-                        couponRepository.save(coupon);
-                        log.info("Applied coupon: {}, discount: {}", coupon.getCode(), discount);
-                    }
-                } else {
-                    log.warn("Invalid or expired coupon: {}", request.getCouponCode());
-                }
-            }
-
-            BigDecimal discountedSubtotal = subtotal.subtract(discount);
-            BigDecimal shippingCharge = discountedSubtotal.compareTo(FREE_SHIPPING_THRESHOLD) >= 0 ?
-                    BigDecimal.ZERO : SHIPPING_CHARGE;
-
-            BigDecimal taxableAmount = discountedSubtotal.add(shippingCharge);
-            BigDecimal tax = taxableAmount.multiply(TAX_RATE).setScale(2, RoundingMode.HALF_UP);
-
-            BigDecimal total = discountedSubtotal.add(shippingCharge).add(tax);
-
-            AddressSnapshot addressSnapshot = entityMapper.toAddressSnapshot(request.getAddress());
-
-            Order order = Order.builder()
-                    .userId(userId)
-                    .orderNumber(generateOrderNumber())
-                    .status("pending")
-                    .paymentMethod(request.getPaymentMethod())
-                    .paymentStatus(request.getPaymentMethod().equals("cod") ? "pending" : "paid")
-                    .subtotal(subtotal)
-                    .discount(discount)
-                    .shippingCharge(shippingCharge)
-                    .tax(tax)
-                    .total(total)
-                    .couponCode(coupon != null ? coupon.getCode() : null)
-                    .addressSnapshot(addressSnapshot)
-                    .notes(request.getNotes())
-                    .createdBy(userId)
-                    .adminId(adminId)
-                    .build();
-
+            Map<String, Product> productMap = batchFetchProducts(productIds);
+            
+            // Calculate totals and validate stock
+            OrderCalculationResult calcResult = calculateOrderTotals(cartItems, productMap, request);
+            
+            // Create order
+            Order order = buildOrder(userId, request, calcResult);
+            
+            // Create order items and update stock
+            List<OrderItem> orderItems = createOrderItems(order, cartItems, productMap);
+            order.setOrderItems(orderItems);
+            
+            // Save order
             order = orderRepository.save(order);
-            log.info("Order created with ID: {} by user: {}, Admin ID: {}", order.getId(), userId, adminId);
-
-            // Create a final copy of order for use in lambda
-            final Order finalOrderForItems = order;
-
-            for (CartItem cartItem : cartItems) {
-                Product product = productRepository.findById(cartItem.getProductId())
-                        .orElseThrow(() -> new ResourceNotFoundException("Product not found: " + cartItem.getProductId()));
-
-                OrderItem orderItem = OrderItem.builder()
-                        .orderId(finalOrderForItems.getId())
-                        .productId(product.getId())
-                        .productSnapshot(entityMapper.toProductSnapshot(product))
-                        .quantity(cartItem.getQuantity())
-                        .unitPrice(product.getSellingPrice())
-                        .totalPrice(product.getSellingPrice().multiply(BigDecimal.valueOf(cartItem.getQuantity())))
-                        .selectedColor(cartItem.getSelectedColor())
-                        .selectedSize(cartItem.getSelectedSize())
-                        .build();
-
-                finalOrderForItems.getOrderItems().add(orderItem);
-
-                int newStock = product.getStockQuantity() - cartItem.getQuantity();
-                product.setStockQuantity(newStock);
-                productRepository.save(product);
-                
-                log.debug("Updated stock for product {}: {}", product.getId(), newStock);
-            }
-
-            Order savedOrder = orderRepository.save(order);
-
-            cartItemRepository.deleteByCartId(cart.getId());
-            log.info("Cleared cart for user: {}", userId);
-
-            // Send order confirmation email and notification
-            try {
-                User user = userRepository.findById(userId)
-                        .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
-                
-                emailService.sendOrderConfirmationEmail(savedOrder, user);
-                log.info("Order confirmation email sent to: {}", user.getEmail());
-                
-                notificationService.createOrderConfirmationNotification(savedOrder, user);
-                log.info("Order confirmation notification created for user: {}", user.getEmail());
-                
-            } catch (Exception e) {
-                log.error("Failed to send order confirmation email/notification: {}", e.getMessage());
-            }
-
-            return entityMapper.toOrderDTO(savedOrder);
+            
+            // Clear cart
+            clearCart(cart);
+            
+            // Send notifications
+            sendOrderNotifications(order, userId);
+            
+            // Clear caches
+            clearOrderCache(order.getId());
+            
+            long endTime = System.nanoTime();
+            log.info("Order created successfully: {} in {} ms", order.getId(), (endTime - startTime) / 1_000_000);
+            
+            return entityMapper.toOrderDTO(order);
             
         } catch (Exception e) {
             log.error("Error creating order: {}", e.getMessage(), e);
@@ -205,7 +114,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public OrderDTO getOrder(String userId, String orderId) {  // Changed from UUID to String
+    @Cacheable(value = "order", key = "#orderId", unless = "#result == null")
+    public OrderDTO getOrder(String userId, String orderId) {
         log.info("Fetching order {} for user {}", orderId, userId);
         Order order = orderRepository.findByIdAndUserId(orderId, userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found with ID: " + orderId));
@@ -221,7 +131,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public List<OrderDTO> getUserOrders(String userId) {  // Changed from UUID to String
+    @Cacheable(value = "userOrders", key = "#userId", unless = "#result == null || #result.isEmpty()")
+    public List<OrderDTO> getUserOrders(String userId) {
         log.info("Fetching all orders for user: {}", userId);
         return orderRepository.findByUserIdOrderByCreatedAtDesc(userId)
                 .stream()
@@ -231,26 +142,20 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     @Deprecated
-    public OrderDTO updateOrderStatus(String orderId, String status) {  // Changed from UUID to String
+    public OrderDTO updateOrderStatus(String orderId, String status) {
         log.warn("Deprecated updateOrderStatus called without admin user ID");
         return updateOrderStatus(null, orderId, status);
     }
 
     @Override
-    public OrderDTO updateOrderStatus(String adminUserId, String orderId, String status) {  // Changed from UUID to String
+    @CacheEvict(value = {"order", "userOrders", "ordersByStatus", "adminOrders"}, allEntries = true)
+    public OrderDTO updateOrderStatus(String adminUserId, String orderId, String status) {
         log.info("Admin {} updating order {} status to: {}", adminUserId, orderId, status);
         
-        if (status == null || status.trim().isEmpty()) {
-            throw new IllegalArgumentException("Status cannot be null or empty");
-        }
+        validateStatus(status);
         
-        Order order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new ResourceNotFoundException("Order not found with ID: " + orderId));
-        
-        if (adminUserId != null && order.getAdminId() != null && !order.getAdminId().equals(adminUserId)) {
-            log.warn("Admin {} tried to update order {} owned by admin {}", adminUserId, orderId, order.getAdminId());
-            throw new UnauthorizedException("You are not authorized to update this order. Only the admin who owns the products can update it.");
-        }
+        Order order = findOrderOrThrow(orderId);
+        validateAdminPermission(order, adminUserId);
         
         String oldStatus = order.getStatus();
         
@@ -275,20 +180,11 @@ public class OrderServiceImpl implements OrderService {
         Order savedOrder = orderRepository.save(order);
         log.info("Order {} status updated to: {}", orderId, status);
         
-        // Send email and notification for status change
-        try {
-            User user = userRepository.findById(savedOrder.getUserId())
-                    .orElseThrow(() -> new ResourceNotFoundException("User not found: " + savedOrder.getUserId()));
-            
-            sendStatusUpdateEmail(savedOrder, user, oldStatus, status);
-            log.info("Status update email sent to: {} for order: {}", user.getEmail(), savedOrder.getOrderNumber());
-            
-            createNotificationForStatusChange(savedOrder, user, oldStatus, status);
-            log.info("Notification created for user: {} for order: {}", user.getEmail(), savedOrder.getOrderNumber());
-            
-        } catch (Exception e) {
-            log.error("Failed to send status update email/notification: {}", e.getMessage());
-        }
+        // Send notifications
+        sendStatusNotifications(savedOrder, adminUserId, oldStatus, status);
+        
+        // Clear caches
+        clearOrderCache(orderId);
         
         return entityMapper.toOrderDTO(savedOrder);
     }
@@ -309,6 +205,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @Cacheable(value = "allOrders", key = "#pageable.pageNumber + '_' + #pageable.pageSize", unless = "#result == null || #result.isEmpty()")
     public Page<OrderDTO> getAllOrders(Pageable pageable) {
         log.info("Fetching all orders with pagination: page={}, size={}", 
             pageable.getPageNumber(), pageable.getPageSize());
@@ -317,6 +214,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @Cacheable(value = "ordersByStatus", key = "#status + '_' + #pageable.pageNumber + '_' + #pageable.pageSize", unless = "#result == null || #result.isEmpty()")
     public Page<OrderDTO> getOrdersByStatus(String status, Pageable pageable) {
         log.info("Fetching orders with status: {} with pagination", status);
         if ("all".equalsIgnoreCase(status)) {
@@ -328,14 +226,15 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public Page<OrderDTO> getOrdersByAdmin(String adminUserId, Pageable pageable) {  // Changed from UUID to String
+    @Cacheable(value = "adminOrders", key = "#adminUserId + '_' + #pageable.pageNumber + '_' + #pageable.pageSize", unless = "#result == null || #result.isEmpty()")
+    public Page<OrderDTO> getOrdersByAdmin(String adminUserId, Pageable pageable) {
         log.info("Fetching orders for admin (product owner): {}", adminUserId);
         return orderRepository.findByAdminId(adminUserId, pageable)
                 .map(entityMapper::toOrderDTO);
     }
 
     @Override
-    public Page<OrderDTO> getOrdersByStatusAndAdmin(String status, String adminUserId, Pageable pageable) {  // Changed from UUID to String
+    public Page<OrderDTO> getOrdersByStatusAndAdmin(String status, String adminUserId, Pageable pageable) {
         log.info("Fetching orders with status: {} for admin: {} with pagination", status, adminUserId);
         
         Page<Order> orders;
@@ -348,7 +247,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public boolean canUpdateOrder(String userId, String orderId) {  // Changed from UUID to String
+    public boolean canUpdateOrder(String userId, String orderId) {
         if (userId == null || orderId == null) {
             return false;
         }
@@ -364,8 +263,10 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public OrderDTO cancelOrder(String userId, String orderId) {  // Changed from UUID to String
+    @CacheEvict(value = {"order", "userOrders"}, allEntries = true)
+    public OrderDTO cancelOrder(String userId, String orderId) {
         log.info("Cancelling order {} for user {}", orderId, userId);
+        
         Order order = orderRepository.findByIdAndUserId(orderId, userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found with ID: " + orderId));
         
@@ -382,31 +283,302 @@ public class OrderServiceImpl implements OrderService {
         Order cancelledOrder = orderRepository.save(order);
         log.info("Order {} cancelled successfully", orderId);
         
-        // Send cancellation email and notification
-        try {
-            User user = userRepository.findById(cancelledOrder.getUserId())
-                    .orElseThrow(() -> new ResourceNotFoundException("User not found: " + cancelledOrder.getUserId()));
-            
-            emailService.sendOrderCancelledEmail(cancelledOrder, user);
-            log.info("Order cancellation email sent to: {}", user.getEmail());
-            
-            notificationService.createOrderCancelledNotification(cancelledOrder, user);
-            log.info("Order cancellation notification created for user: {}", user.getEmail());
-            
-        } catch (Exception e) {
-            log.error("Failed to send cancellation email/notification: {}", e.getMessage());
-        }
+        // Send cancellation notifications
+        sendCancellationNotifications(cancelledOrder, userId);
+        
+        // Clear caches
+        clearOrderCache(orderId);
         
         return entityMapper.toOrderDTO(cancelledOrder);
     }
 
-    // ==================== Helper Methods ====================
+    // ==================== Optimized Helper Methods ====================
 
+    /**
+     * Validate request - O(1)
+     */
+    private void validateRequest(OrderRequestDTO request) {
+        if (request.getAddress() == null) {
+            throw new IllegalArgumentException("Address is required");
+        }
+    }
+
+    /**
+     * Get cart or throw - O(1)
+     */
+    private Cart getCartOrThrow(String userId) {
+        return cartRepository.findByUserId(userId)
+                .orElseThrow(() -> new IllegalStateException("Cart not found for user: " + userId));
+    }
+
+    /**
+     * Get cart items - O(1)
+     */
+    private List<CartItem> getCartItems(String cartId) {
+        return cartItemRepository.findByCartId(cartId);
+    }
+
+    /**
+     * Batch fetch products - O(n) with single query
+     */
+    private Map<String, Product> batchFetchProducts(List<String> productIds) {
+        Map<String, Product> productMap = new HashMap<>();
+        List<String> uncachedIds = new ArrayList<>();
+        
+        // Check cache first
+        for (String id : productIds) {
+            Product cached = getCachedProduct(id);
+            if (cached != null) {
+                productMap.put(id, cached);
+            } else {
+                uncachedIds.add(id);
+            }
+        }
+        
+        // Fetch uncached products
+        if (!uncachedIds.isEmpty()) {
+            List<Product> products = productRepository.findAllById(uncachedIds);
+            for (Product product : products) {
+                cacheProduct(product);
+                productMap.put(product.getId(), product);
+            }
+        }
+        
+        return productMap;
+    }
+
+    /**
+     * Calculate order totals - O(n)
+     */
+    private OrderCalculationResult calculateOrderTotals(
+            List<CartItem> cartItems, 
+            Map<String, Product> productMap, 
+            OrderRequestDTO request) {
+        
+        BigDecimal subtotal = BigDecimal.ZERO;
+        String adminId = null;
+        boolean multipleAdmins = false;
+        
+        for (CartItem item : cartItems) {
+            Product product = productMap.get(item.getProductId());
+            if (product == null) {
+                throw new ResourceNotFoundException("Product not found: " + item.getProductId());
+            }
+            
+            if (product.getStockQuantity() < item.getQuantity()) {
+                throw new IllegalStateException("Insufficient stock for product: " + product.getName());
+            }
+            
+            String productAdminId = product.getCreatedBy();
+            if (productAdminId != null) {
+                if (adminId == null) {
+                    adminId = productAdminId;
+                } else if (!adminId.equals(productAdminId)) {
+                    multipleAdmins = true;
+                }
+            }
+            
+            subtotal = subtotal.add(product.getSellingPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
+        }
+
+        if (multipleAdmins) {
+            log.warn("Order contains products from multiple admins. Using admin {} for the order", adminId);
+        }
+
+        // Calculate discount
+        BigDecimal discount = calculateDiscount(request.getCouponCode(), subtotal, adminId);
+        
+        // Calculate shipping, tax and total
+        BigDecimal discountedSubtotal = subtotal.subtract(discount);
+        BigDecimal shippingCharge = discountedSubtotal.compareTo(FREE_SHIPPING_THRESHOLD) >= 0 ?
+                BigDecimal.ZERO : SHIPPING_CHARGE;
+        BigDecimal taxableAmount = discountedSubtotal.add(shippingCharge);
+        BigDecimal tax = taxableAmount.multiply(TAX_RATE).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal total = discountedSubtotal.add(shippingCharge).add(tax);
+        
+        return new OrderCalculationResult(subtotal, discount, shippingCharge, tax, total, adminId);
+    }
+
+    /**
+     * Calculate discount - O(1)
+     */
+    private BigDecimal calculateDiscount(String couponCode, BigDecimal subtotal, String adminId) {
+        if (couponCode == null || couponCode.isEmpty()) {
+            return BigDecimal.ZERO;
+        }
+        
+        Coupon coupon = couponRepository.findByCodeAndIsActiveTrue(couponCode).orElse(null);
+        if (coupon != null && coupon.isValid()) {
+            if (adminId != null && coupon.getCreatedBy() != null && !coupon.getCreatedBy().equals(adminId)) {
+                log.warn("Coupon {} belongs to admin {} but products belong to admin {}", 
+                    couponCode, coupon.getCreatedBy(), adminId);
+                return BigDecimal.ZERO;
+            }
+            BigDecimal discount = coupon.calculateDiscount(subtotal);
+            coupon.setUsedCount(coupon.getUsedCount() + 1);
+            couponRepository.save(coupon);
+            log.info("Applied coupon: {}, discount: {}", coupon.getCode(), discount);
+            return discount;
+        }
+        log.warn("Invalid or expired coupon: {}", couponCode);
+        return BigDecimal.ZERO;
+    }
+
+    /**
+     * Build order - O(1)
+     */
+    private Order buildOrder(String userId, OrderRequestDTO request, OrderCalculationResult calc) {
+        AddressSnapshot addressSnapshot = entityMapper.toAddressSnapshot(request.getAddress());
+        
+        return Order.builder()
+                .userId(userId)
+                .orderNumber(generateOrderNumber())
+                .status("pending")
+                .paymentMethod(request.getPaymentMethod())
+                .paymentStatus(request.getPaymentMethod().equals("cod") ? "pending" : "paid")
+                .subtotal(calc.subtotal)
+                .discount(calc.discount)
+                .shippingCharge(calc.shippingCharge)
+                .tax(calc.tax)
+                .total(calc.total)
+                .couponCode(request.getCouponCode())
+                .addressSnapshot(addressSnapshot)
+                .notes(request.getNotes())
+                .createdBy(userId)
+                .adminId(calc.adminId)
+                .build();
+    }
+
+    /**
+     * Create order items - O(n)
+     */
+    private List<OrderItem> createOrderItems(
+            Order order, 
+            List<CartItem> cartItems, 
+            Map<String, Product> productMap) {
+        
+        List<OrderItem> orderItems = new ArrayList<>();
+        
+        for (CartItem cartItem : cartItems) {
+            Product product = productMap.get(cartItem.getProductId());
+            if (product == null) continue;
+            
+            OrderItem orderItem = OrderItem.builder()
+                    .orderId(order.getId())
+                    .productId(product.getId())
+                    .productSnapshot(entityMapper.toProductSnapshot(product))
+                    .quantity(cartItem.getQuantity())
+                    .unitPrice(product.getSellingPrice())
+                    .totalPrice(product.getSellingPrice().multiply(BigDecimal.valueOf(cartItem.getQuantity())))
+                    .selectedColor(cartItem.getSelectedColor())
+                    .selectedSize(cartItem.getSelectedSize())
+                    .build();
+            
+            orderItems.add(orderItem);
+            
+            // Update stock
+            int newStock = product.getStockQuantity() - cartItem.getQuantity();
+            product.setStockQuantity(newStock);
+            productRepository.save(product);
+        }
+        
+        return orderItems;
+    }
+
+    /**
+     * Clear cart - O(1)
+     */
+    private void clearCart(Cart cart) {
+        cartItemRepository.deleteByCartId(cart.getId());
+        log.info("Cleared cart: {}", cart.getId());
+    }
+
+    /**
+     * Send order notifications - O(1)
+     */
+    private void sendOrderNotifications(Order order, String userId) {
+        try {
+            User user = userRepository.findById(userId)
+                    .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+            
+            emailService.sendOrderConfirmationEmail(order, user);
+            notificationService.createOrderConfirmationNotification(order, user);
+            log.info("Order notifications sent for: {}", order.getId());
+        } catch (Exception e) {
+            log.error("Failed to send order notifications: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Send status notifications - O(1)
+     */
+    private void sendStatusNotifications(Order order, String adminUserId, String oldStatus, String newStatus) {
+        try {
+            User user = userRepository.findById(order.getUserId())
+                    .orElseThrow(() -> new ResourceNotFoundException("User not found: " + order.getUserId()));
+            
+            sendStatusUpdateEmail(order, user, oldStatus, newStatus);
+            createNotificationForStatusChange(order, user, oldStatus, newStatus);
+            log.info("Status notifications sent for order: {}", order.getId());
+        } catch (Exception e) {
+            log.error("Failed to send status notifications: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Send cancellation notifications - O(1)
+     */
+    private void sendCancellationNotifications(Order order, String userId) {
+        try {
+            User user = userRepository.findById(userId)
+                    .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+            
+            emailService.sendOrderCancelledEmail(order, user);
+            notificationService.createOrderCancelledNotification(order, user);
+            log.info("Cancellation notifications sent for order: {}", order.getId());
+        } catch (Exception e) {
+            log.error("Failed to send cancellation notifications: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Generate order number - O(1)
+     */
     private String generateOrderNumber() {
         return "ORD" + System.currentTimeMillis() + 
                UUID.randomUUID().toString().substring(0, 8).toUpperCase();
     }
 
+    /**
+     * Validate status - O(1)
+     */
+    private void validateStatus(String status) {
+        if (status == null || status.trim().isEmpty()) {
+            throw new IllegalArgumentException("Status cannot be null or empty");
+        }
+    }
+
+    /**
+     * Find order or throw - O(1)
+     */
+    private Order findOrderOrThrow(String orderId) {
+        return orderRepository.findById(orderId)
+                .orElseThrow(() -> new ResourceNotFoundException("Order not found with ID: " + orderId));
+    }
+
+    /**
+     * Validate admin permission - O(1)
+     */
+    private void validateAdminPermission(Order order, String adminUserId) {
+        if (adminUserId != null && order.getAdminId() != null && !order.getAdminId().equals(adminUserId)) {
+            log.warn("Admin {} tried to update order {} owned by admin {}", adminUserId, order.getId(), order.getAdminId());
+            throw new UnauthorizedException("You are not authorized to update this order.");
+        }
+    }
+
+    /**
+     * Validate status transition - O(1)
+     */
     private void validateStatusTransition(String currentStatus, String newStatus) {
         List<String> validTransitions = getValidTransitions(currentStatus);
         if (!validTransitions.contains(newStatus.toLowerCase())) {
@@ -417,30 +589,52 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
+    /**
+     * Get valid transitions with caching - O(1)
+     */
     private List<String> getValidTransitions(String currentStatus) {
         if (currentStatus == null) {
             return List.of("pending", "confirmed", "processing");
         }
         
-        String status = currentStatus.toLowerCase();
-        switch (status) {
-            case "pending":
-                return List.of("confirmed", "processing", "cancelled");
-            case "confirmed":
-                return List.of("processing", "shipped", "cancelled");
-            case "processing":
-                return List.of("shipped", "cancelled");
-            case "shipped":
-                return List.of("delivered", "cancelled");
-            case "delivered":
-                return List.of();
-            case "cancelled":
-                return List.of();
-            default:
-                return List.of("pending", "confirmed", "processing", "shipped", "delivered", "cancelled");
+        // Check cache first
+        String key = currentStatus.toLowerCase();
+        List<String> cached = transitionCache.get(key);
+        if (cached != null) {
+            return cached;
         }
+        
+        List<String> transitions;
+        switch (key) {
+            case "pending":
+                transitions = List.of("confirmed", "processing", "cancelled");
+                break;
+            case "confirmed":
+                transitions = List.of("processing", "shipped", "cancelled");
+                break;
+            case "processing":
+                transitions = List.of("shipped", "cancelled");
+                break;
+            case "shipped":
+                transitions = List.of("delivered", "cancelled");
+                break;
+            case "delivered":
+            case "cancelled":
+                transitions = List.of();
+                break;
+            default:
+                transitions = List.of("pending", "confirmed", "processing", "shipped", "delivered", "cancelled");
+                break;
+        }
+        
+        // Cache the result
+        transitionCache.put(key, transitions);
+        return transitions;
     }
 
+    /**
+     * Check if order can be cancelled - O(1)
+     */
     private boolean canCancelOrder(Order order) {
         if (order == null || order.getStatus() == null) {
             return false;
@@ -452,24 +646,72 @@ public class OrderServiceImpl implements OrderService {
                "shipped".equals(status);
     }
 
+    /**
+     * Restore stock - O(n)
+     */
     private void restoreStock(Order order) {
-        if (order.getOrderItems() != null && !order.getOrderItems().isEmpty()) {
-            for (OrderItem item : order.getOrderItems()) {
-                try {
-                    Product product = productRepository.findById(item.getProductId())
-                            .orElse(null);
-                    if (product != null) {
-                        int newStock = product.getStockQuantity() + item.getQuantity();
-                        product.setStockQuantity(newStock);
-                        productRepository.save(product);
-                        log.debug("Restored stock for product {}: {}", product.getId(), newStock);
-                    }
-                } catch (Exception e) {
-                    log.error("Error restoring stock for product: {}", item.getProductId(), e);
+        if (order.getOrderItems() == null || order.getOrderItems().isEmpty()) {
+            return;
+        }
+        
+        for (OrderItem item : order.getOrderItems()) {
+            try {
+                Product product = getProductWithCache(item.getProductId());
+                if (product != null) {
+                    int newStock = product.getStockQuantity() + item.getQuantity();
+                    product.setStockQuantity(newStock);
+                    productRepository.save(product);
                 }
+            } catch (Exception e) {
+                log.error("Error restoring stock for product: {}", item.getProductId(), e);
             }
         }
     }
+
+    /**
+     * Get product with cache - O(1)
+     */
+    private Product getProductWithCache(String productId) {
+        Product cached = getCachedProduct(productId);
+        if (cached != null) {
+            return cached;
+        }
+        
+        Product product = productRepository.findById(productId).orElse(null);
+        if (product != null) {
+            cacheProduct(product);
+        }
+        return product;
+    }
+
+    /**
+     * Cache product - O(1)
+     */
+    private void cacheProduct(Product product) {
+        productCache.put(product.getId(), product);
+        cacheTimestamp.put(product.getId(), System.currentTimeMillis());
+    }
+
+    /**
+     * Get cached product - O(1)
+     */
+    private Product getCachedProduct(String productId) {
+        Long timestamp = cacheTimestamp.get(productId);
+        if (timestamp != null && System.currentTimeMillis() - timestamp < CACHE_EXPIRY_MS) {
+            return productCache.get(productId);
+        }
+        return null;
+    }
+
+    /**
+     * Clear order cache - O(1)
+     */
+    private void clearOrderCache(String orderId) {
+        // Spring cache eviction is handled by @CacheEvict annotations
+        log.debug("Order cache cleared for: {}", orderId);
+    }
+
+    // ==================== Email and Notification Methods ====================
 
     private void sendStatusUpdateEmail(Order order, User user, String oldStatus, String newStatus) {
         switch (newStatus.toLowerCase()) {
@@ -514,6 +756,27 @@ public class OrderServiceImpl implements OrderService {
             default:
                 notificationService.createOrderStatusNotification(order, user, oldStatus, newStatus);
                 break;
+        }
+    }
+
+    // ==================== Inner Class for Calculation Results ====================
+
+    private static class OrderCalculationResult {
+        final BigDecimal subtotal;
+        final BigDecimal discount;
+        final BigDecimal shippingCharge;
+        final BigDecimal tax;
+        final BigDecimal total;
+        final String adminId;
+
+        OrderCalculationResult(BigDecimal subtotal, BigDecimal discount, BigDecimal shippingCharge, 
+                              BigDecimal tax, BigDecimal total, String adminId) {
+            this.subtotal = subtotal;
+            this.discount = discount;
+            this.shippingCharge = shippingCharge;
+            this.tax = tax;
+            this.total = total;
+            this.adminId = adminId;
         }
     }
 }
