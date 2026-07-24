@@ -139,6 +139,10 @@ public class AuthController {
                     .body("Invalid credentials");
         }
     }
+    @GetMapping("/wakeup")
+    public ResponseEntity<String> wakeUp(){
+    	return ResponseEntity.ok("always wakeup");
+    }
     
     @GetMapping("/verify")
     public ResponseEntity<String> verifyEmail(@RequestParam String token) {
