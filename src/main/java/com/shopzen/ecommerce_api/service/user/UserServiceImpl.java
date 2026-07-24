@@ -10,8 +10,6 @@ import com.shopzen.ecommerce_api.repository.UserRepository;
 import com.shopzen.ecommerce_api.service.email.EmailService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,7 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -42,7 +39,6 @@ public class UserServiceImpl implements UserService {
     private static final long CACHE_EXPIRY_MS = 300_000; // 5 minutes
 
     @Override
-    @Cacheable(value = "user", key = "#email", unless = "#result == null")
     public User findByEmail(String email) {
         log.debug("Finding user by email: {}", email);
         long startTime = System.nanoTime();
@@ -66,7 +62,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @Cacheable(value = "user", key = "#id", unless = "#result == null")
     public User findById(String id) {
         log.debug("Finding user by id: {}", id);
         long startTime = System.nanoTime();
@@ -96,7 +91,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public User registerUser(RegisterRequest request) {
         log.info("📝 Registering user: {}", request.getEmail());
         long startTime = System.nanoTime();
@@ -134,7 +128,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public User verifyUser(String token) {
         log.info("🔍 Verifying token: {}", token);
         long startTime = System.nanoTime();
@@ -171,7 +164,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public void resendVerificationEmail(String email) {
         log.info("📧 Resending verification email for: {}", email);
         
@@ -204,7 +196,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public User updateProfile(String userId, ProfileUpdateDTO profileUpdate) {
         log.info("Updating profile for user: {}", userId);
         
@@ -251,7 +242,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @Cacheable(value = "userProfile", key = "#userId", unless = "#result == null")
     public UserProfileDTO getUserProfile(String userId) {
         log.debug("Getting profile for user: {}", userId);
         long startTime = System.nanoTime();
@@ -276,7 +266,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public UserProfileDTO updateUserProfile(String userId, UserProfileDTO profileDTO) {
         log.info("Updating user profile for: {}", userId);
         
@@ -323,7 +312,6 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    @CacheEvict(value = {"user", "userProfile"}, allEntries = true)
     public User makeAdmin(String userId) {
         log.info("Making user admin: {}", userId);
         
