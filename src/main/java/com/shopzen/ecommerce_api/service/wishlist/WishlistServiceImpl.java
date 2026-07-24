@@ -17,7 +17,6 @@ import com.shopzen.ecommerce_api.util.EntityMapper;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
@@ -35,6 +34,9 @@ public class WishlistServiceImpl implements WishlistService {
     private final Map<String, Boolean> wishlistCheckCache = new ConcurrentHashMap<>();
     private final Map<String, Long> cacheTimestamp = new ConcurrentHashMap<>();
     private static final long CACHE_EXPIRY_MS = 300_000; // 5 minutes
+    
+    // Product cache - separate map for products
+    private final Map<String, Product> productCache = new ConcurrentHashMap<>();
 
     @Override
     @Cacheable(value = "wishlist", key = "#userId", unless = "#result == null || #result.isEmpty()")
@@ -257,9 +259,10 @@ public class WishlistServiceImpl implements WishlistService {
      */
     private List<WishlistItemDTO> getCachedWishlist(String userId) {
         if (userId == null) return null;
-        Long timestamp = cacheTimestamp.get("wishlist_" + userId);
+        String key = "wishlist_" + userId;
+        Long timestamp = cacheTimestamp.get(key);
         if (timestamp != null && System.currentTimeMillis() - timestamp < CACHE_EXPIRY_MS) {
-            return wishlistCache.get("wishlist_" + userId);
+            return wishlistCache.get(key);
         }
         return null;
     }
@@ -279,9 +282,10 @@ public class WishlistServiceImpl implements WishlistService {
      */
     private Boolean getCachedWishlistCheck(String cacheKey) {
         if (cacheKey == null) return null;
-        Long timestamp = cacheTimestamp.get("check_" + cacheKey);
+        String key = "check_" + cacheKey;
+        Long timestamp = cacheTimestamp.get(key);
         if (timestamp != null && System.currentTimeMillis() - timestamp < CACHE_EXPIRY_MS) {
-            return wishlistCheckCache.get("check_" + cacheKey);
+            return wishlistCheckCache.get(key);
         }
         return null;
     }
@@ -298,25 +302,26 @@ public class WishlistServiceImpl implements WishlistService {
 
     /**
      * Get cached product - O(1)
+     * FIXED: Uses separate productCache map instead of casting
      */
     private Product getCachedProduct(String productId) {
         if (productId == null) return null;
-        Long timestamp = cacheTimestamp.get("product_" + productId);
+        String key = "product_" + productId;
+        Long timestamp = cacheTimestamp.get(key);
         if (timestamp != null && System.currentTimeMillis() - timestamp < CACHE_EXPIRY_MS) {
-            return (Product) ((Map<String, Object>) wishlistCache.get("product_" + productId)).get("product");
+            return productCache.get(key);
         }
         return null;
     }
 
     /**
      * Cache product - O(1)
+     * FIXED: Uses separate productCache map instead of storing in wishlistCache
      */
     private void cacheProduct(Product product) {
         if (product == null) return;
         String key = "product_" + product.getId();
-        Map<String, Object> wrapper = new HashMap<>();
-        wrapper.put("product", product);
-        wishlistCache.put(key, (List<WishlistItemDTO>) (List<?>) wrapper);
+        productCache.put(key, product);
         cacheTimestamp.put(key, System.currentTimeMillis());
     }
 
