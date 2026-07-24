@@ -83,14 +83,16 @@ public class OrderServiceImpl implements OrderService {
             // Calculate totals and validate stock
             OrderCalculationResult calcResult = calculateOrderTotals(cartItems, productMap, request);
             
-            // Create order
+            // ✅ Step 1: Build and SAVE the Order FIRST to generate ID
             Order order = buildOrder(userId, request, calcResult);
+            order = orderRepository.save(order);
+            log.info("Order created with ID: {}", order.getId());
             
-            // Create order items and update stock
+            // ✅ Step 2: Create OrderItems with the saved order ID
             List<OrderItem> orderItems = createOrderItems(order, cartItems, productMap);
             order.setOrderItems(orderItems);
             
-            // Save order
+            // ✅ Step 3: Save the Order with its items
             order = orderRepository.save(order);
             
             // Clear cart
@@ -425,7 +427,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     /**
-     * Build order - O(1)
+     * ✅ FIXED: Build order - O(1)
+     * This method no longer includes order items
      */
     private Order buildOrder(String userId, OrderRequestDTO request, OrderCalculationResult calc) {
         AddressSnapshot addressSnapshot = entityMapper.toAddressSnapshot(request.getAddress());
@@ -450,7 +453,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     /**
-     * Create order items - O(n)
+     * ✅ FIXED: Create order items with the saved order ID - O(n)
      */
     private List<OrderItem> createOrderItems(
             Order order, 
@@ -464,7 +467,7 @@ public class OrderServiceImpl implements OrderService {
             if (product == null) continue;
             
             OrderItem orderItem = OrderItem.builder()
-                    .orderId(order.getId())
+                    .orderId(order.getId()) // ✅ Now order.getId() is NOT null
                     .productId(product.getId())
                     .productSnapshot(entityMapper.toProductSnapshot(product))
                     .quantity(cartItem.getQuantity())
@@ -480,6 +483,7 @@ public class OrderServiceImpl implements OrderService {
             int newStock = product.getStockQuantity() - cartItem.getQuantity();
             product.setStockQuantity(newStock);
             productRepository.save(product);
+            log.debug("Updated stock for product {}: {}", product.getId(), newStock);
         }
         
         return orderItems;
