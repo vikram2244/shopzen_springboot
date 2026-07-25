@@ -96,8 +96,8 @@ public class WishlistServiceImpl implements WishlistService {
             throw new ResourceNotFoundException("Product not found");
         }
 
-        // Check if already in wishlist (cache check)
-        if (isInWishlistWithCache(userId, productId)) {
+        // 🔥 FIXED: Check if already in wishlist using exists method
+        if (wishlistItemRepository.existsByUserIdAndProductId(userId, productId)) {
             throw new RuntimeException("Product already in wishlist");
         }
 
@@ -127,17 +127,24 @@ public class WishlistServiceImpl implements WishlistService {
         log.info("Removing product {} from wishlist for user: {}", productId, userId);
         long startTime = System.nanoTime();
         
-        // Use find with optimized query
-        WishlistItem item = wishlistItemRepository.findByUserIdAndProductId(userId, productId)
-                .orElseThrow(() -> new ResourceNotFoundException("Item not found in wishlist"));
+        // 🔥 FIXED: Get all items and delete them all (handles duplicates)
+        List<WishlistItem> items = wishlistItemRepository.findByUserIdAndProductId(userId, productId);
         
-        wishlistItemRepository.delete(item);
+        if (items.isEmpty()) {
+            throw new ResourceNotFoundException("Item not found in wishlist");
+        }
+        
+        // Delete all matching items (handles duplicates gracefully)
+        wishlistItemRepository.deleteAll(items);
+        
+        // Alternatively, use the delete method directly
+        // wishlistItemRepository.deleteByUserIdAndProductId(userId, productId);
         
         // Clear caches
         clearWishlistCache(userId);
         
         long endTime = System.nanoTime();
-        log.info("Product removed from wishlist in {} ms", (endTime - startTime) / 1_000_000);
+        log.info("Removed {} items from wishlist in {} ms", items.size(), (endTime - startTime) / 1_000_000);
     }
 
     @Override
@@ -302,7 +309,6 @@ public class WishlistServiceImpl implements WishlistService {
 
     /**
      * Get cached product - O(1)
-     * FIXED: Uses separate productCache map instead of casting
      */
     private Product getCachedProduct(String productId) {
         if (productId == null) return null;
@@ -316,7 +322,6 @@ public class WishlistServiceImpl implements WishlistService {
 
     /**
      * Cache product - O(1)
-     * FIXED: Uses separate productCache map instead of storing in wishlistCache
      */
     private void cacheProduct(Product product) {
         if (product == null) return;
