@@ -1,4 +1,4 @@
-package com.shopzen.ecommerce_api.controller;
+ package com.shopzen.ecommerce_api.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -42,7 +42,7 @@ public class ProductController {
 
     @GetMapping("/products/id/{id}")
     @Operation(summary = "Get product by ID (alternative)")
-    public ResponseEntity<ProductDTO> getProductByIdAlt(@PathVariable String id) {  // Changed from UUID to String
+    public ResponseEntity<ProductDTO> getProductByIdAlt(@PathVariable String id) {
         log.info("Fetching product by ID (alt): {}", id);
         return ResponseEntity.ok(productService.getProductById(id));
     }
