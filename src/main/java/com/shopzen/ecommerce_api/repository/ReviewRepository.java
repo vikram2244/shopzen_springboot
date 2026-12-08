@@ -44,6 +44,9 @@ public interface ReviewRepository extends JpaRepository<Review, String> {  // Ch
     
     @Query("SELECT r.rating, COUNT(r) FROM Review r WHERE r.productId = :productId GROUP BY r.rating ORDER BY r.rating DESC")
     List<Object[]> getRatingDistribution(@Param("productId") String productId);  // Changed from UUID to String
+
+    @Query("SELECT r.productId, COUNT(r), COALESCE(AVG(r.rating), 0.0) FROM Review r WHERE r.productId IN :productIds GROUP BY r.productId")
+    List<Object[]> getReviewStatsByProductIds(@Param("productIds") List<String> productIds);
     
     @Query("SELECT COUNT(r) FROM Review r")
     Long countTotalReviews();

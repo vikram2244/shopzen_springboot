@@ -34,22 +34,11 @@ public class WebConfig implements WebMvcConfigurer {
     public CorsFilter corsFilter() {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         CorsConfiguration config = new CorsConfiguration();
-        
-        // Parse origins
-        List<String> origins = Arrays.asList(allowedOrigins.split(","));
-        config.setAllowedOrigins(origins);
-        
-        // Parse methods
-        List<String> methods = Arrays.asList(allowedMethods.split(","));
-        config.setAllowedMethods(methods);
-        
-        // Parse headers
-        List<String> headers = Arrays.asList(allowedHeaders.split(","));
-        config.setAllowedHeaders(headers);
-        
+        config.setAllowedOrigins(Arrays.asList(allowedOrigins.split(",")));
+        config.setAllowedMethods(Arrays.asList(allowedMethods.split(",")));
+        config.setAllowedHeaders(Arrays.asList(allowedHeaders.split(",")));
         config.setAllowCredentials(allowCredentials);
         config.setMaxAge(maxAge);
-        
         source.registerCorsConfiguration("/**", config);
         return new CorsFilter(source);
     }
@@ -59,7 +48,6 @@ public class WebConfig implements WebMvcConfigurer {
         List<String> origins = Arrays.asList(allowedOrigins.split(","));
         List<String> methods = Arrays.asList(allowedMethods.split(","));
         List<String> headers = Arrays.asList(allowedHeaders.split(","));
-        
         registry.addMapping("/**")
                 .allowedOrigins(origins.toArray(new String[0]))
                 .allowedMethods(methods.toArray(new String[0]))

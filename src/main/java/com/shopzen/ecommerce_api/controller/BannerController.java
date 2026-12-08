@@ -4,6 +4,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -16,6 +17,7 @@ import com.shopzen.ecommerce_api.service.banner.BannerService;
 import com.shopzen.ecommerce_api.util.SecurityUtils;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api")
@@ -29,14 +31,18 @@ public class BannerController {
     @Operation(summary = "Get all active banners")
     public ResponseEntity<ApiResponseDTO<List<BannerDTO>>> getActiveBanners() {
         List<BannerDTO> banners = bannerService.getActiveBanners();
-        return ResponseEntity.ok(ApiResponseDTO.success(banners));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.maxAge(120, TimeUnit.SECONDS).cachePublic())
+                .body(ApiResponseDTO.success(banners));
     }
 
     @GetMapping("/banners/{id}")
     @Operation(summary = "Get banner by ID")
     public ResponseEntity<ApiResponseDTO<BannerDTO>> getBannerById(@PathVariable String id) {  // Changed from UUID to String
         BannerDTO banner = bannerService.getBannerById(id);
-        return ResponseEntity.ok(ApiResponseDTO.success(banner));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.maxAge(120, TimeUnit.SECONDS).cachePublic())
+                .body(ApiResponseDTO.success(banner));
     }
     
     @GetMapping("/admin/banners")

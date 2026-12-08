@@ -91,7 +91,7 @@ public class ProductServiceImpl implements ProductService {
     }
 
     @Override
-    @Cacheable(value = "products", key = "#filters.hashCode() + '_' + #pageable.pageNumber + '_' + #pageable.pageSize", unless = "#result == null || #result.isEmpty()")
+    @Cacheable(value = "products", key = "T(java.util.Objects).hash(#filters.search, #filters.categoryId, #filters.brandId, #filters.minPrice, #filters.maxPrice, #filters.minRating, #filters.isFeatured, #filters.isTrending, #filters.isNewArrival, #filters.isBestseller, #filters.inStock, #filters.sortBy, #pageable.pageNumber, #pageable.pageSize, #pageable.sort.toString())", unless = "#result == null || #result.isEmpty()")
     public Page<ProductDTO> getProducts(ProductFiltersDTO filters, Pageable pageable) {
         log.info("Fetching products with filters");
         long startTime = System.nanoTime();
@@ -117,8 +117,8 @@ public class ProductServiceImpl implements ProductService {
             products = productRepository.findAllActive(pageable);
         }
         
-        // Batch enrich products
-        Page<ProductDTO> result = products.map(this::enrichProductDTO);
+        List<ProductDTO> enriched = enrichProductDTOs(products.getContent());
+        Page<ProductDTO> result = new org.springframework.data.domain.PageImpl<>(enriched, pageable, products.getTotalElements());
         
         long endTime = System.nanoTime();
         log.debug("Fetched {} products in {} ms", result.getTotalElements(), (endTime - startTime) / 1_000_000);
@@ -344,82 +344,106 @@ public class ProductServiceImpl implements ProductService {
      */
     private ProductDTO enrichProductDTO(Product product) {
         if (product == null) return null;
-        
-        ProductDTO dto = entityMapper.toProductDTO(product);
-        
-        // Enrich with category (cached)
-        dto = enrichWithCategoryCached(dto, product.getCategoryId());
-        
-        // Enrich with review data (cached)
-        dto = enrichWithReviewDataCached(dto, product.getId());
-        
-        // Enrich with creator info (cached)
-        dto = enrichWithCreatorInfoCached(dto, product.getCreatedBy());
-        
-        return dto;
+        List<ProductDTO> enriched = enrichProductDTOs(Collections.singletonList(product));
+        return enriched.isEmpty() ? null : enriched.get(0);
+    }
+
+    /**
+     * Batch enrich products to avoid N+1 queries on list endpoints.
+     */
+    private List<ProductDTO> enrichProductDTOs(List<Product> products) {
+        if (products == null || products.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<String> categoryIds = products.stream()
+                .map(Product::getCategoryId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+        Map<String, Category> categoryMap = fetchCategoriesBatch(categoryIds);
+
+        List<String> creatorIds = products.stream()
+                .map(Product::getCreatedBy)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+        Map<String, User> creatorMap = fetchUsersBatch(creatorIds);
+
+        List<String> productIds = products.stream()
+                .map(Product::getId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+
+        Map<String, long[]> reviewStats = new HashMap<>();
+        if (!productIds.isEmpty()) {
+            try {
+                for (Object[] row : reviewRepository.getReviewStatsByProductIds(productIds)) {
+                    if (row == null || row.length < 3 || row[0] == null) continue;
+                    String pid = String.valueOf(row[0]);
+                    long count = row[1] instanceof Number ? ((Number) row[1]).longValue() : 0L;
+                    double avg = row[2] instanceof Number ? ((Number) row[2]).doubleValue() : 0.0;
+                    reviewStats.put(pid, new long[]{count, Double.doubleToLongBits(avg)});
+                }
+            } catch (Exception e) {
+                log.warn("Failed batch review stats fetch, falling back to defaults: {}", e.getMessage());
+            }
+        }
+
+        List<ProductDTO> result = new ArrayList<>(products.size());
+        for (Product product : products) {
+            ProductDTO dto = entityMapper.toProductDTO(product);
+
+            if (product.getCategoryId() != null) {
+                Category category = categoryMap.get(product.getCategoryId());
+                if (category != null) {
+                    dto.setCategory(ProductDTO.CategorySummary.builder()
+                            .id(category.getId())
+                            .name(category.getName())
+                            .slug(category.getSlug())
+                            .build());
+                }
+            }
+
+            long[] stats = reviewStats.get(product.getId());
+            if (stats != null) {
+                dto.setReviewCount((int) stats[0]);
+                dto.setRating(Double.longBitsToDouble(stats[1]));
+            } else {
+                dto.setReviewCount(product.getReviewCount() != null ? product.getReviewCount() : 0);
+                dto.setRating(product.getRating() != null ? product.getRating().doubleValue() : 0.0);
+            }
+
+            if (product.getCreatedBy() != null) {
+                User creator = creatorMap.get(product.getCreatedBy());
+                if (creator != null) {
+                    String name = creator.getFullName();
+                    if (name == null || name.isEmpty()) {
+                        name = (creator.getFirstName() != null ? creator.getFirstName() : "") + " " + (creator.getLastName() != null ? creator.getLastName() : "");
+                        name = name.trim();
+                    }
+                    dto.setCreatedBy(product.getCreatedBy());
+                    dto.setCreatorName(name.isEmpty() ? "Unknown" : name);
+                } else {
+                    dto.setCreatedBy(product.getCreatedBy());
+                    dto.setCreatorName("Unknown");
+                }
+            } else {
+                dto.setCreatedBy(null);
+                dto.setCreatorName("Unknown");
+            }
+
+            result.add(dto);
+        }
+        return result;
     }
 
     /**
      * Fetch product list with batch processing - O(n)
      */
     private List<ProductDTO> fetchProductList(List<Product> products) {
-        if (products == null || products.isEmpty()) {
-            return Collections.emptyList();
-        }
-        
-        // Batch fetch all categories in one query
-        List<String> categoryIds = products.stream()
-                .map(Product::getCategoryId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .collect(Collectors.toList());
-        
-        Map<String, Category> categoryMap = fetchCategoriesBatch(categoryIds);
-        
-        // Batch fetch all creators in one query
-        List<String> creatorIds = products.stream()
-                .map(Product::getCreatedBy)
-                .filter(Objects::nonNull)
-                .distinct()
-                .collect(Collectors.toList());
-        
-        Map<String, User> creatorMap = fetchUsersBatch(creatorIds);
-        
-        // Batch fetch review data in one query (using count and avg)
-        // This is handled in the enrich method with individual queries
-        // Could be optimized further with batch review queries
-        
-        return products.stream()
-                .map(product -> {
-                    ProductDTO dto = entityMapper.toProductDTO(product);
-                    
-                    // Enrich with category (from cached map)
-                    if (product.getCategoryId() != null) {
-                        Category category = categoryMap.get(product.getCategoryId());
-                        if (category != null) {
-                            dto.setCategory(ProductDTO.CategorySummary.builder()
-                                    .id(category.getId())
-                                    .name(category.getName())
-                                    .slug(category.getSlug())
-                                    .build());
-                        }
-                    }
-                    
-                    // Enrich with review data
-                    enrichWithReviewData(dto, product.getId());
-                    
-                    // Enrich with creator info
-                    if (product.getCreatedBy() != null) {
-                        User creator = creatorMap.get(product.getCreatedBy());
-                        if (creator != null) {
-                            dto.setCreatedBy(product.getCreatedBy());
-                            dto.setCreatorName(creator.getFullName());
-                        }
-                    }
-                    
-                    return dto;
-                })
-                .collect(Collectors.toList());
+        return enrichProductDTOs(products);
     }
 
     /**

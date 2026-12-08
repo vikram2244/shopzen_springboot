@@ -21,82 +21,27 @@ public class CacheConfig {
     public CacheManager cacheManager() {
         CaffeineCacheManager cacheManager = new CaffeineCacheManager();
         cacheManager.setCacheNames(Arrays.asList(
-            // User caches
-            "user",
-            "userProfile",
-            "userDetails",
-            
-            // Banner caches
-            "activeBanners",
-            "allBanners",
-            "banner",
-            
-            // Brand caches
-            "activeBrands",
-            "brand",
-            "allBrands",
-            
-            // Cart caches
-            "cartItems",
-            "cartSummary",
-            
-            // Category caches
-            "allCategories",
-            "activeCategories",
-            "category",
-            "subCategories",
-            "categoryTree",
-            
-            // Coupon caches
-            "publicCoupons",
-            "coupon",
-            
-            // Product caches
-            "product",
-            "products",
-            "productsByCategory",
-            "featuredProducts",
-            "trendingProducts",
-            "newArrivals",
-            "bestSellers",
-            "relatedProducts",
-            "adminProducts",
-            
-            // Order caches
-            "order",
-            "userOrders",
-            "allOrders",
-            "ordersByStatus",
-            "adminOrders",
-            
-            // Wishlist caches
-            "wishlist",
-            "wishlistCheck",
-            
-            // Address caches
-            "userAddresses",
-            "address"
+            "user", "userProfile", "userDetails",
+            "activeBanners", "allBanners", "banner",
+            "activeBrands", "brand", "allBrands",
+            "cartItems", "cartSummary",
+            "allCategories", "activeCategories", "category", "subCategories", "categoryTree",
+            "publicCoupons", "coupon",
+            "product", "products", "productsByCategory", "featuredProducts", "trendingProducts",
+            "newArrivals", "bestSellers", "relatedProducts", "adminProducts",
+            "order", "userOrders", "allOrders", "ordersByStatus", "adminOrders",
+            "wishlist", "wishlistCheck",
+            "userAddresses", "address"
         ));
-        
+
+        // Larger cache + async refresh characteristics for read-heavy catalog endpoints
         cacheManager.setCaffeine(Caffeine.newBuilder()
-            .expireAfterWrite(5, TimeUnit.MINUTES)
-            .maximumSize(1000)
+            .initialCapacity(256)
+            .expireAfterWrite(10, TimeUnit.MINUTES)
+            .maximumSize(5000)
             .recordStats()
         );
-        
-        return cacheManager;
-    }
-    
-    // Optional: Bean for cache statistics monitoring
-    @Bean
-    public CacheManager cacheManagerWithStats() {
-        CaffeineCacheManager cacheManager = new CaffeineCacheManager();
-        cacheManager.setCacheNames(Arrays.asList("product", "user", "category"));
-        cacheManager.setCaffeine(Caffeine.newBuilder()
-            .expireAfterWrite(5, TimeUnit.MINUTES)
-            .maximumSize(1000)
-            .recordStats()
-        );
+
         return cacheManager;
     }
 }

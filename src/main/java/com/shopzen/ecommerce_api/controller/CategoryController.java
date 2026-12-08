@@ -1,6 +1,7 @@
 package com.shopzen.ecommerce_api.controller;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -9,6 +10,7 @@ import com.shopzen.ecommerce_api.dto.product.CategoryRequestDTO;
 import com.shopzen.ecommerce_api.service.category.CategoryService;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api")
@@ -19,32 +21,32 @@ public class CategoryController {
     
     @GetMapping("/categories")
     public ResponseEntity<List<CategoryDTO>> getAllCategories() {
-        return ResponseEntity.ok(categoryService.getAllCategories());
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getAllCategories());
     }
 
     @GetMapping("/categories/active")
     public ResponseEntity<List<CategoryDTO>> getActiveCategories() {
-        return ResponseEntity.ok(categoryService.getActiveCategories());
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getActiveCategories());
     }
 
     @GetMapping("/categories/slug/{slug}")
     public ResponseEntity<CategoryDTO> getCategoryBySlug(@PathVariable String slug) {
-        return ResponseEntity.ok(categoryService.getCategoryBySlug(slug));
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getCategoryBySlug(slug));
     }
 
     @GetMapping("/categories/{id}")
     public ResponseEntity<CategoryDTO> getCategoryById(@PathVariable String id) {  // Changed from UUID to String
-        return ResponseEntity.ok(categoryService.getCategoryById(id));
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getCategoryById(id));
     }
 
     @GetMapping("/categories/{parentId}/sub")
     public ResponseEntity<List<CategoryDTO>> getSubCategories(@PathVariable String parentId) {  // Changed from UUID to String
-        return ResponseEntity.ok(categoryService.getSubCategories(parentId));
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getSubCategories(parentId));
     }
 
     @GetMapping("/categories/tree")
     public ResponseEntity<List<CategoryDTO>> getCategoryTree() {
-        return ResponseEntity.ok(categoryService.getCategoryTree());
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(300, TimeUnit.SECONDS).cachePublic()).body(categoryService.getCategoryTree());
     }
 
     @PostMapping("/admin/categories")
